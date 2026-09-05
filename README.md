@@ -1,0 +1,197 @@
+# MaSzyna Hardware Protocol v2 - Arduino client
+
+Client library for **MHPv2** (also known as UART v2), the protocol the
+[MaSzyna](https://github.com/MaSzyna-EU07/maszyna) railway simulator uses to talk to external
+hardware: driving desks, indicator panels, gauges, radio panels and complete simulator cabs.
+
+Unlike the old UART v1 layout, nothing here is hard coded to a byte offset. A controller says which
+symbols it wants by name, the simulator answers with short session handles, and from then on only
+the values that were asked for travel over the wire.
+
+The protocol specification lives in the simulator repository:
+`docs/hardware_protocol_v2.txt` (English) and `docs/hardware_protocol_v2_pl.txt` (Polish).
+
+## What the library does for you
+
+* COBS framing with a CRC32C protected header, so a corrupted or half received frame is dropped, never misread
+* the whole handshake: HELLO, WELCOME, symbol resolution, subscriptions, initial snapshot, DEVICE_READY
+* automatic reconnection - unplug the USB cable, plug it back in, everything is re-resolved and re-subscribed on its own
+* state cache with per value quality, so a gauge can tell "no data" from "does not apply to this locomotive" from a real zero
+* discrete commands with acknowledgement and retransmission, and duplicate safe retries
+* continuous controls with their own sequence numbers, so a late packet cannot undo a newer position
+* input helpers: switch baseline on connect, edge detection, analogue deadband and rate limiting
+* link statistics matching what the simulator shows in its debug panel
+* no dynamic allocation, no blocking calls, no timers or interrupts of its own
+
+## Supported boards
+
+Anything with a `Stream` (a hardware serial port) and a C++11 compiler: Uno, Nano, Mega, Leonardo,
+ESP32, ESP8266, RP2040, STM32, Teensy, SAMD. On an Uno the library and a small sketch fit in about
+800 bytes of RAM with the tuned limits shown below; on a Mega the defaults are comfortable.
+
+## Installation
+
+Copy this folder into your Arduino `libraries` directory, or add it as a submodule and point the IDE
+at it. Then:
+
+```cpp
+#include <MHPv2.h>
+```
+
+## Simulator side
+
+Add one entry per controller to `eu07.ini`:
+
+```
+uart2 COM4 115200
+```
+
+Diagnostics for every link show up in the simulator debug panel, section **Hardware Protocol v2**.
+
+## Quick start
+
+```cpp
+#include <MHPv2.h>
+
+MHPClient mhp(Serial1);
+
+uint8_t stVelocity, cmdBrake, cmdHorn;
+
+void setup()
+{
+    Serial1.begin(115200);
+
+    stVelocity = mhp.subscribeState("state.velocity", MHP_PERIODIC_OR_CHANGE, 50, 0.2f);
+    cmdBrake   = mhp.addCommand("command.trainbrakeset");
+    cmdHorn    = mhp.addCommand("command.horn");
+
+    mhp.begin("EU07 Main Desk", "cab.main");
+}
+
+void loop()
+{
+    mhp.poll();
+
+    if (mhp.ready()) {
+        mhp.control(cmdBrake, mhpScale(analogRead(A0), 0, 1023, 0.0f, 1.0f));
+        mhp.button(cmdHorn, digitalRead(2) == LOW);
+    }
+
+    analogWrite(5, mhp.isValid(stVelocity)
+        ? (int)mhpScale((long)mhp.getFloat(stVelocity), 0, 160, 0.0f, 255.0f)
+        : 0);
+}
+```
+
+`poll()` must be called as often as possible and never blocks. Everything else is optional.
+
+## API
+
+### Registering symbols (before `begin()`)
+
+| Call | Meaning |
+| --- | --- |
+| `subscribeState(name, mode, periodMs, deadband)` | state symbol the simulator should push to us |
+| `addState(name)` | state symbol resolved but not subscribed |
+| `addCommand(name)` | command symbol for `sendCommand()` / `setControl()` |
+
+All three return a symbol id, or `MHP_INVALID_SYMBOL` if the table is full. Names must stay valid
+for the lifetime of the program - string literals are the normal case.
+
+Subscription modes: `MHP_PERIODIC`, `MHP_ON_CHANGE`, `MHP_PERIODIC_OR_CHANGE`. The deadband is
+absolute and in the unit of the symbol, so `0.01f` on `state.pipe_pressure` means "tell me about
+changes of 0.01 bar or more".
+
+### Reading state
+
+| Call | Meaning |
+| --- | --- |
+| `getFloat(sym)` / `getLong(sym)` / `getBool(sym)` | last received value |
+| `quality(sym)` | `MHP_QUALITY_VALID`, `STALE`, `UNAVAILABLE`, `INVALID`, `NOT_APPLICABLE` |
+| `isValid(sym)` | quality is VALID |
+| `isApplicable(sym)` | the symbol means something on the current vehicle |
+| `value(sym)` | the whole `MHPValue` (number, wire type, quality) |
+
+Check the quality before driving a gauge. `state.hv_voltage` on a diesel locomotive comes back as
+`NOT_APPLICABLE`, not as 0 V - park the needle instead of showing zero.
+
+### Driving the simulator
+
+| Call | Meaning |
+| --- | --- |
+| `sendCommand(sym, action, p1, p2)` | discrete command, retransmitted until acknowledged |
+| `sendCommandFast(sym, action, p1, p2)` | the same without acknowledgement |
+| `setControl(sym, value)` | continuous control, sent immediately |
+| `button(sym, pressed)` | PRESS/RELEASE on transitions only, with baseline on connect |
+| `button(onSym, offSym, state)` | two position switch driving two different commands |
+| `control(sym, value, deadband, minIntervalMs)` | analogue control, sent only on real movement |
+
+Actions are `MHP_PRESS`, `MHP_RELEASE`, `MHP_REPEAT`.
+
+`button()` deliberately does nothing the first time it is called after a connection: the position a
+switch happens to be in when the desk connects is a baseline, not an event. That is what keeps a
+horn from sounding when the operator plugs the USB cable in with the button pressed.
+
+Values outside the range declared by the simulator are rejected with `OUT_OF_RANGE` rather than
+clipped, and the rejection arrives in the `onError` callback.
+
+### Link
+
+| Call | Meaning |
+| --- | --- |
+| `connected()` / `ready()` | session established / DEVICE_READY sent |
+| `linkState()` | `MHP_LINK_HELLO`, `RESOLVING`, `SUBSCRIBING`, `READY` |
+| `sessionId()`, `frameSize()` | current session |
+| `silenceMs()` | milliseconds since the last valid frame |
+| `statistics()` | frames, CRC and framing errors, NACKs, retransmissions, sessions, round trip time |
+| `sendDiagnostics(...)` | supply voltage, temperature, overflows - shown in the simulator debug panel |
+| `querySymbol(sym)` | ask for unit and range, answered through `onSymbolInfo` |
+
+Use `silenceMs()` as an output watchdog: about two seconds without a frame means the link is gone
+and gauges and lamps should go to a defined safe state.
+
+### Callbacks
+
+`onState`, `onReady`, `onDisconnect`, `onError`, `onSymbolInfo`, `onContextChange`. All are
+optional; the state cache alone is enough for most panels. `onContextChange` fires when the player
+changes vehicle, which is when a generic panel may want to re-read symbol metadata.
+
+## Memory and tuning
+
+Define these before including the library, or as build flags:
+
+| Macro | Default | Meaning |
+| --- | --- | --- |
+| `MHP_MAX_SYMBOLS` | 16 | how many symbols can be registered |
+| `MHP_FRAME_SIZE` | 192 | receive and transmit buffer, and the frame size advertised in HELLO |
+| `MHP_MAX_PENDING` | 4 | commands waiting for acknowledgement at the same time |
+
+Measured with avr-gcc 7.3 on a small but complete sketch (three symbols, controls and lamps):
+
+| Board | Settings | Flash | RAM |
+| --- | --- | --- | --- |
+| Uno / Nano (atmega328p) | `-DMHP_FRAME_SIZE=96 -DMHP_MAX_SYMBOLS=8` | 13.7 kB | 798 B |
+| Mega (atmega2560) | defaults | 13.9 kB | 1214 B |
+
+The simulator negotiates the frame size down to whatever the device asks for, so a small buffer
+costs nothing but a few more messages during symbol resolution.
+
+## Notes on the wire
+
+* One serial connection is one controller with one session. Several controllers each get their own `uart2` entry.
+* 115200 baud is plenty for a small panel; 1000000 suits a full desk.
+* Send analogue controls at 20-50 Hz and buttons on events. Unchanged values should not be sent at all - `control()` and `button()` already take care of that.
+* Store symbol **names** in your configuration, never handles. Handles only live as long as a session.
+
+## Examples
+
+| Sketch | What it shows |
+| --- | --- |
+| `MinimalDesk` | the smallest useful controller: one lever, one button, one lamp |
+| `IndicatorPanel` | receive only panel with PWM gauges, quality handling and an output watchdog |
+| `DrivingDesk` | full desk: master controller, brakes, reverser, switches, lamps, device diagnostics |
+| `LinkDiagnostics` | prints link state, counters and round trip time to the USB port |
+
+## Licence
+
+Mozilla Public License 2.0, the same as the simulator.
