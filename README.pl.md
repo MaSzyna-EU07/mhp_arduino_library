@@ -21,6 +21,8 @@ oraz `docs/hardware_protocol_v2.txt` (angielska).
 * komendy dyskretne z potwierdzeniem i ponawianiem, odporne na powtórne wykonanie
 * nastawy ciągłe z własnymi numerami sekwencji, więc spóźniony pakiet nie cofnie nowszej pozycji
 * pomoc przy wejściach: ustalenie stanu wyjściowego przełączników po połączeniu, wykrywanie zboczy, strefa nieczułości i ograniczanie częstotliwości dla wejść analogowych
+* log tekstowy: linie wysłane przez kontroler trafiają do logu symulatora i do jego panelu diagnostycznego
+* procedury diagnostyczne: kontroler zgłasza, co potrafi, operator uruchamia wybraną procedurę z panelu diagnostycznego, a procedura może wyświetlić w symulatorze okno komunikatu i odczytać, który przycisk został wciśnięty
 * statystyki łącza odpowiadające temu, co symulator pokazuje w panelu diagnostycznym
 * brak dynamicznej alokacji, brak wywołań blokujących, brak własnych timerów i przerwań
 
@@ -154,6 +156,41 @@ przycinane, a informacja o odrzuceniu trafia do zwrotki `onError`.
 Użyj `silenceMs()` jako watchdoga wyjść: około dwóch sekund bez ramki oznacza, że łącze padło, a
 mierniki i lampki powinny przejść w zdefiniowany stan bezpieczny.
 
+### Diagnostyka i log urządzenia
+
+| Wywołanie | Znaczenie |
+| --- | --- |
+| `logInfo(tekst)` / `logWarning` / `logError` / `logDebug` | jedna linia do logu symulatora i do panelu diagnostycznego |
+| `log(poziom, tekst, liczba)` | to samo z dopisaną liczbą, bez wciągania printf |
+| `addDiagnostic(nazwa)` | rejestruje procedurę; nazwa jest tym, co operator zobaczy na rozwijanej liście |
+| `onDiagnosticRun(zwrotka)` / `onDiagnosticCancel(zwrotka)` | symulator prosi o uruchomienie albo przerwanie procedury |
+| `diagnosticActive()` / `diagnosticFunction()` | która procedura akurat działa |
+| `diagnosticProgress(procent, komunikat)` | widoczne na żywo w panelu diagnostycznym |
+| `diagnosticFinished(sukces, komunikat)` | kończy procedurę |
+| `prompt(tekst, opcja0, opcja1, opcja2)` | prosi symulator o okno komunikatu; bez nazw przycisków pokazuje samo OK |
+| `promptPending()` / `promptAnswered()` / `promptResult()` | czekanie na użytkownika i odczyt numeru przycisku (albo `MHP_PROMPT_DISMISSED`) |
+
+Procedura nie może blokować: `onDiagnosticRun` tylko ją uzbraja, a praca dzieje się jako mała maszyna
+stanu tykana z `loop()` — dzięki temu heartbeaty lecą dalej, kiedy użytkownik się zastanawia.
+Przykład `ValveCalibration` robi dokładnie to:
+
+```cpp
+fnCalibrate = mhp.addDiagnostic("kalibruj zawory analogowe");   // w setup()
+
+// krok 1 maszyny stanu
+if (mhp.prompt("Ustaw zawor hamulca w pozycji odciecie", "Gotowe", "Przerwij")) {
+    step = WAIT_RELEASED;
+}
+// krok 2
+if (mhp.promptAnswered()) {
+    if (mhp.promptResult() != 0) { mhp.diagnosticFinished(false, "przerwane"); }
+    else { calibration.released = readValve(); mhp.diagnosticProgress(50, "zapisano"); step = ASK_EMERGENCY; }
+}
+```
+
+Jeśli łącze padnie w trakcie procedury, biblioteka sama ją zwija: woła zwrotkę anulowania, a
+symulator widzi zakończenie ze statusem FAILED.
+
 ### Zwrotki
 
 `onState`, `onReady`, `onDisconnect`, `onError`, `onSymbolInfo`, `onContextChange`. Wszystkie są
@@ -169,14 +206,15 @@ Zdefiniuj przed dołączeniem biblioteki albo jako flagi kompilacji:
 | `MHP_MAX_SYMBOLS` | 16 | ile symboli można zarejestrować |
 | `MHP_FRAME_SIZE` | 192 | bufor odbiorczy i nadawczy oraz rozmiar ramki ogłaszany w HELLO |
 | `MHP_MAX_PENDING` | 4 | ile komend może naraz czekać na potwierdzenie |
+| `MHP_MAX_DIAGNOSTICS` | 4 | ile procedur diagnostycznych może zarejestrować szkic |
 
 Zmierzone kompilatorem avr-gcc 7.3 na niewielkim, ale kompletnym szkicu (trzy symbole, nastawy i
 lampki):
 
 | Płytka | Ustawienia | Flash | RAM |
 | --- | --- | --- | --- |
-| Uno / Nano (atmega328p) | `-DMHP_FRAME_SIZE=96 -DMHP_MAX_SYMBOLS=8` | 13,7 kB | 798 B |
-| Mega (atmega2560) | domyślne | 13,9 kB | 1214 B |
+| Uno / Nano (atmega328p) | `-DMHP_FRAME_SIZE=96 -DMHP_MAX_SYMBOLS=8 -DMHP_MAX_DIAGNOSTICS=2` | 16,3 kB | 881 B |
+| Mega (atmega2560) | domyślne | 16,5 kB | 1301 B |
 
 Symulator negocjuje rozmiar ramki w dół, do tego, o co poprosi urządzenie, więc mały bufor kosztuje
 tylko kilka dodatkowych wiadomości podczas rozwiązywania symboli.
@@ -195,6 +233,8 @@ tylko kilka dodatkowych wiadomości podczas rozwiązywania symboli.
 | `MinimalDesk` | najmniejszy sensowny kontroler: jedna dźwignia, jeden przycisk, jedna lampka |
 | `IndicatorPanel` | panel tylko odbiorczy z miernikami PWM, obsługą jakości i watchdogiem wyjść |
 | `DrivingDesk` | pełny pulpit: nastawnik, hamulce, nawrotnik, przełączniki, lampki, diagnostyka urządzenia |
+| `AlerterButton` | panel bezpieczeństwa: odfiltrowany przycisk czuwaka, lampki czuwaka i SHP, buzzer |
+| `ValveCalibration` | procedury diagnostyczne: kalibracja zaworu hamulca z oknami komunikatów i zapisem do EEPROM oraz test lampek |
 | `LinkDiagnostics` | wypisuje stan łącza, liczniki i czas obiegu na port USB |
 
 ## Licencja

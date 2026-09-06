@@ -20,6 +20,8 @@ The protocol specification lives in the simulator repository:
 * discrete commands with acknowledgement and retransmission, and duplicate safe retries
 * continuous controls with their own sequence numbers, so a late packet cannot undo a newer position
 * input helpers: switch baseline on connect, edge detection, analogue deadband and rate limiting
+* a text log: lines the controller sends land in the simulator log and in its debug panel
+* diagnostic routines: the controller lists the procedures it offers, the operator starts one from the debug panel, and the routine can put a message box on the simulator screen and read back which button was pressed
 * link statistics matching what the simulator shows in its debug panel
 * no dynamic allocation, no blocking calls, no timers or interrupts of its own
 
@@ -150,6 +152,41 @@ clipped, and the rejection arrives in the `onError` callback.
 Use `silenceMs()` as an output watchdog: about two seconds without a frame means the link is gone
 and gauges and lamps should go to a defined safe state.
 
+### Diagnostics and the device log
+
+| Call | Meaning |
+| --- | --- |
+| `logInfo(text)` / `logWarning` / `logError` / `logDebug` | one line to the simulator log and debug panel |
+| `log(severity, text, number)` | the same with a number appended, without dragging in printf |
+| `addDiagnostic(name)` | registers a routine; the name is what the operator sees in the drop down |
+| `onDiagnosticRun(handler)` / `onDiagnosticCancel(handler)` | the simulator asks to start or stop a routine |
+| `diagnosticActive()` / `diagnosticFunction()` | which routine, if any, is running |
+| `diagnosticProgress(percent, message)` | shown live in the debug panel |
+| `diagnosticFinished(success, message)` | ends the routine |
+| `prompt(text, option0, option1, option2)` | asks the simulator to show a message box; without labels it shows a single OK |
+| `promptPending()` / `promptAnswered()` / `promptResult()` | wait for the user, then read the button index (or `MHP_PROMPT_DISMISSED`) |
+
+A routine must not block: `onDiagnosticRun` only arms it, and the work happens as a small state
+machine ticked from `loop()`, so heartbeats keep flowing while the user takes his time. The
+`ValveCalibration` example does exactly that:
+
+```cpp
+fnCalibrate = mhp.addDiagnostic("kalibruj zawory analogowe");   // in setup()
+
+// step 1 of the state machine
+if (mhp.prompt("Ustaw zawor hamulca w pozycji odciecie", "Gotowe", "Przerwij")) {
+    step = WAIT_RELEASED;
+}
+// step 2
+if (mhp.promptAnswered()) {
+    if (mhp.promptResult() != 0) { mhp.diagnosticFinished(false, "przerwane"); }
+    else { calibration.released = readValve(); mhp.diagnosticProgress(50, "zapisano"); step = ASK_EMERGENCY; }
+}
+```
+
+The library unwinds a routine on its own if the link dies while it runs: the cancel handler is
+called and the simulator sees it end as failed.
+
 ### Callbacks
 
 `onState`, `onReady`, `onDisconnect`, `onError`, `onSymbolInfo`, `onContextChange`. All are
@@ -165,13 +202,14 @@ Define these before including the library, or as build flags:
 | `MHP_MAX_SYMBOLS` | 16 | how many symbols can be registered |
 | `MHP_FRAME_SIZE` | 192 | receive and transmit buffer, and the frame size advertised in HELLO |
 | `MHP_MAX_PENDING` | 4 | commands waiting for acknowledgement at the same time |
+| `MHP_MAX_DIAGNOSTICS` | 4 | diagnostic routines the sketch can register |
 
 Measured with avr-gcc 7.3 on a small but complete sketch (three symbols, controls and lamps):
 
 | Board | Settings | Flash | RAM |
 | --- | --- | --- | --- |
-| Uno / Nano (atmega328p) | `-DMHP_FRAME_SIZE=96 -DMHP_MAX_SYMBOLS=8` | 13.7 kB | 798 B |
-| Mega (atmega2560) | defaults | 13.9 kB | 1214 B |
+| Uno / Nano (atmega328p) | `-DMHP_FRAME_SIZE=96 -DMHP_MAX_SYMBOLS=8 -DMHP_MAX_DIAGNOSTICS=2` | 16.3 kB | 881 B |
+| Mega (atmega2560) | defaults | 16.5 kB | 1301 B |
 
 The simulator negotiates the frame size down to whatever the device asks for, so a small buffer
 costs nothing but a few more messages during symbol resolution.
@@ -190,6 +228,8 @@ costs nothing but a few more messages during symbol resolution.
 | `MinimalDesk` | the smallest useful controller: one lever, one button, one lamp |
 | `IndicatorPanel` | receive only panel with PWM gauges, quality handling and an output watchdog |
 | `DrivingDesk` | full desk: master controller, brakes, reverser, switches, lamps, device diagnostics |
+| `AlerterButton` | safety panel: debounced acknowledgement button, alerter and SHP lamps, buzzer |
+| `ValveCalibration` | diagnostic routines: brake valve calibration with message boxes and EEPROM, plus a lamp test |
 | `LinkDiagnostics` | prints link state, counters and round trip time to the USB port |
 
 ## Licence

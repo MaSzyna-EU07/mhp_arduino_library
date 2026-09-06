@@ -139,7 +139,21 @@ MHPClient::MHPClient(Stream &stream)
     , m_onError(NULL)
     , m_onSymbolInfo(NULL)
     , m_onContext(NULL)
+    , m_onDiagnosticRun(NULL)
+    , m_onDiagnosticCancel(NULL)
+    , m_diagnosticCount(0)
+    , m_diagnosticFunction(0)
+    , m_diagnosticActive(false)
+    , m_promptId(0)
+    , m_promptSentAt(0)
+    , m_promptText(NULL)
+    , m_promptOptionCount(0)
+    , m_promptOption(MHP_PROMPT_DISMISSED)
+    , m_promptPending(false)
+    , m_promptAnswered(false)
 {
+    memset(m_diagnostics, 0, sizeof(m_diagnostics));
+    memset(m_promptOptions, 0, sizeof(m_promptOptions));
     memset(&m_statistics, 0, sizeof(m_statistics));
     memset(m_pending, 0, sizeof(m_pending));
     m_novalue.number = 0.0f;
@@ -332,6 +346,9 @@ void MHPClient::resetSession(bool notify)
         m_pending[index].active = false;
     }
 
+    /* a routine cannot survive the session it was started in */
+    abortDiagnostic();
+
     if (notify && wasConnected && (m_onDisconnect != NULL)) {
         m_onDisconnect();
     }
@@ -400,7 +417,7 @@ void MHPClient::sendHello()
     writer.u8(MHP_PROTOCOL_MAJOR);
     writer.u8(MHP_PROTOCOL_MINOR);
     writer.u16(m_requestedFrameSize);
-    writer.u32(m_capabilities);
+    writer.u32(m_capabilities | (m_diagnosticCount > 0 ? (uint32_t)MHP_CAP_DIAGNOSTIC_FUNCTIONS : 0UL));
     writer.str(m_deviceName);
     writer.str(m_deviceRole);
     if (m_deviceId != NULL) {
@@ -503,6 +520,8 @@ void MHPClient::sendSubscribeChunk()
 
 void MHPClient::sendDeviceReady()
 {
+    sendDiagnosticFunctions();
+
     MHPWriter writer = beginMessage();
     endMessage(MHP_MSG_DEVICE_READY, MHP_FLAG_NONE, writer);
     m_link = MHP_LINK_READY;
@@ -848,6 +867,15 @@ void MHPClient::handleFrame(const uint8_t *packet, uint16_t size)
             m_onContext();
         }
         break;
+    case MHP_MSG_DIAGNOSTIC_RUN:
+        handleDiagnosticRun(reader, flags);
+        break;
+    case MHP_MSG_DIAGNOSTIC_CANCEL:
+        handleDiagnosticCancel(reader);
+        break;
+    case MHP_MSG_DIAGNOSTIC_PROMPT_RESULT:
+        handlePromptResult(reader);
+        break;
     default:
         break;
     }
@@ -1035,6 +1063,250 @@ void MHPClient::handleAck(MHPReader &reader, bool positive)
     }
 }
 
+/* ---- diagnostic routines and the text log ------------------------------- */
+
+uint8_t MHPClient::addDiagnostic(const char *name)
+{
+    if ((m_diagnosticCount >= MHP_MAX_DIAGNOSTICS) || (name == NULL)) {
+        return MHP_INVALID_SYMBOL;
+    }
+    m_diagnostics[m_diagnosticCount] = name;
+    return m_diagnosticCount++;
+}
+
+void MHPClient::sendDiagnosticFunctions()
+{
+    if (m_diagnosticCount == 0) {
+        return;
+    }
+    MHPWriter writer = beginMessage();
+    writer.u8(m_diagnosticCount);
+    for (uint8_t index = 0; index < m_diagnosticCount; ++index) {
+        writer.u8(index);
+        writer.str(m_diagnostics[index]);
+    }
+    endMessage(MHP_MSG_DIAGNOSTIC_FUNCTIONS, MHP_FLAG_NONE, writer);
+}
+
+void MHPClient::sendDiagnosticStatus(uint8_t state, uint8_t progress, const char *message)
+{
+    if (!connected()) {
+        return;
+    }
+    MHPWriter writer = beginMessage();
+    writer.u8(m_diagnosticFunction);
+    writer.u8(state);
+    writer.u8(progress);
+    writer.str(message != NULL ? message : "");
+    endMessage(MHP_MSG_DIAGNOSTIC_STATUS, MHP_FLAG_NONE, writer);
+}
+
+void MHPClient::handleDiagnosticRun(MHPReader &reader, uint8_t flags)
+{
+    uint32_t const transaction = reader.u32();
+    uint8_t const function = reader.u8();
+    bool const acknowledge = ((flags & MHP_FLAG_ACK_REQUIRED) != 0);
+
+    uint16_t error = MHP_ERR_NONE;
+    if (!reader.ok()) {
+        error = MHP_ERR_INVALID_LENGTH;
+    }
+    else if (function >= m_diagnosticCount) {
+        error = MHP_ERR_UNKNOWN_HANDLE;
+    }
+    else if (m_diagnosticActive) {
+        error = MHP_ERR_BUSY;
+    }
+    else if (!ready()) {
+        error = MHP_ERR_NOT_READY;
+    }
+
+    if (acknowledge) {
+        MHPWriter writer = beginMessage();
+        writer.u32(transaction);
+        writer.u16(MHP_MSG_DIAGNOSTIC_RUN);
+        if (error != MHP_ERR_NONE) {
+            writer.u16(error);
+        }
+        endMessage(
+            (error == MHP_ERR_NONE) ? (uint16_t)MHP_MSG_ACK : (uint16_t)MHP_MSG_NACK,
+            (error == MHP_ERR_NONE) ? (uint8_t)MHP_FLAG_RESPONSE : (uint8_t)(MHP_FLAG_RESPONSE | MHP_FLAG_ERROR),
+            writer);
+    }
+
+    if (error != MHP_ERR_NONE) {
+        return;
+    }
+
+    m_diagnosticActive = true;
+    m_diagnosticFunction = function;
+    cancelPrompt();
+    sendDiagnosticStatus(MHP_DIAGNOSTIC_RUNNING, 0, "started");
+
+    if (m_onDiagnosticRun != NULL) {
+        m_onDiagnosticRun(function);
+    }
+}
+
+void MHPClient::handleDiagnosticCancel(MHPReader &reader)
+{
+    reader.u8();
+    if (!m_diagnosticActive) {
+        return;
+    }
+    uint8_t const function = m_diagnosticFunction;
+    cancelPrompt();
+    if (m_onDiagnosticCancel != NULL) {
+        m_onDiagnosticCancel(function);
+    }
+    if (m_diagnosticActive) {
+        /* the sketch did not end the routine itself */
+        diagnosticFinished(false, "cancelled");
+    }
+}
+
+void MHPClient::handlePromptResult(MHPReader &reader)
+{
+    uint32_t const id = reader.u32();
+    uint8_t const option = reader.u8();
+    if (!reader.ok() || !m_promptPending || (id != m_promptId)) {
+        return;
+    }
+    m_promptPending = false;
+    m_promptAnswered = true;
+    m_promptOption = option;
+}
+
+bool MHPClient::prompt(const char *text, const char *option0, const char *option1, const char *option2)
+{
+    if (!ready() || !m_diagnosticActive || (text == NULL) || m_promptPending) {
+        return false;
+    }
+
+    m_promptText = text;
+    m_promptOptions[0] = option0;
+    m_promptOptions[1] = option1;
+    m_promptOptions[2] = option2;
+    m_promptOptionCount = 0;
+    for (uint8_t index = 0; index < 3; ++index) {
+        if (m_promptOptions[index] == NULL) {
+            break;
+        }
+        ++m_promptOptionCount;
+    }
+
+    ++m_promptId;
+    m_promptAnswered = false;
+    m_promptPending = true;
+    sendPrompt();
+    return true;
+}
+
+void MHPClient::sendPrompt()
+{
+    MHPWriter writer = beginMessage();
+    writer.u32(m_promptId);
+    writer.str(m_promptText);
+    writer.u8(m_promptOptionCount);
+    for (uint8_t index = 0; index < m_promptOptionCount; ++index) {
+        writer.str(m_promptOptions[index]);
+    }
+    endMessage(MHP_MSG_DIAGNOSTIC_PROMPT, MHP_FLAG_NONE, writer);
+    m_promptSentAt = millis();
+}
+
+uint8_t MHPClient::promptResult()
+{
+    m_promptAnswered = false;
+    return m_promptOption;
+}
+
+void MHPClient::cancelPrompt()
+{
+    m_promptPending = false;
+    m_promptAnswered = false;
+    m_promptOption = MHP_PROMPT_DISMISSED;
+}
+
+void MHPClient::diagnosticProgress(uint8_t percent, const char *message)
+{
+    if (!m_diagnosticActive) {
+        return;
+    }
+    sendDiagnosticStatus(MHP_DIAGNOSTIC_RUNNING, (percent <= 100 ? percent : 100), message);
+}
+
+void MHPClient::diagnosticFinished(bool success, const char *message)
+{
+    if (!m_diagnosticActive) {
+        return;
+    }
+    cancelPrompt();
+    sendDiagnosticStatus(success ? MHP_DIAGNOSTIC_SUCCEEDED : MHP_DIAGNOSTIC_FAILED, 100, message);
+    m_diagnosticActive = false;
+}
+
+void MHPClient::abortDiagnostic()
+{
+    cancelPrompt();
+    if (!m_diagnosticActive) {
+        return;
+    }
+    uint8_t const function = m_diagnosticFunction;
+    m_diagnosticActive = false;
+    /* the link died mid routine; the sketch has to unwind whatever it was doing */
+    if (m_onDiagnosticCancel != NULL) {
+        m_onDiagnosticCancel(function);
+    }
+}
+
+void MHPClient::log(uint8_t severity, const char *text)
+{
+    if (!connected() || (text == NULL)) {
+        return;
+    }
+    MHPWriter writer = beginMessage();
+    writer.u8(severity);
+    writer.u32(millis());
+    writer.str(text);
+    endMessage(MHP_MSG_DEVICE_LOG, MHP_FLAG_NONE, writer);
+}
+
+void MHPClient::log(uint8_t severity, const char *text, long value)
+{
+    if (!connected() || (text == NULL)) {
+        return;
+    }
+
+    /* built by hand, so that a log line does not drag printf into the sketch */
+    char buffer[64];
+    uint8_t position = 0;
+    while ((text[position] != 0) && (position < (uint8_t)(sizeof(buffer) - 14))) {
+        buffer[position] = text[position];
+        ++position;
+    }
+    buffer[position++] = ' ';
+
+    char digits[12];
+    uint8_t count = 0;
+    bool const negative = (value < 0);
+    unsigned long magnitude = (unsigned long)(negative ? -value : value);
+    do {
+        digits[count++] = (char)('0' + (magnitude % 10));
+        magnitude /= 10;
+    } while ((magnitude > 0) && (count < sizeof(digits)));
+
+    if (negative) {
+        buffer[position++] = '-';
+    }
+    while (count > 0) {
+        buffer[position++] = digits[--count];
+    }
+    buffer[position] = 0;
+
+    log(severity, buffer);
+}
+
 void MHPClient::poll()
 {
     if (m_started == 0) {
@@ -1086,4 +1358,9 @@ void MHPClient::poll()
     }
 
     servicePending();
+
+    /* a lost prompt would leave the routine waiting for an answer forever */
+    if (m_promptPending && ((now - m_promptSentAt) > 2000UL)) {
+        sendPrompt();
+    }
 }

@@ -12,10 +12,10 @@
 
 #include <stdint.h>
 
-#define MHP_LIBRARY_VERSION "1.0.0"
+#define MHP_LIBRARY_VERSION "1.1.0"
 
 #define MHP_PROTOCOL_MAJOR 2
-#define MHP_PROTOCOL_MINOR 0
+#define MHP_PROTOCOL_MINOR 1
 
 /* 'M', '2', little endian in the frame header */
 #define MHP_MAGIC 0x324DU
@@ -41,6 +41,7 @@ enum {
     MHP_MSG_DEVICE_READY           = 0x0008,
     MHP_MSG_DEVICE_INFO            = 0x0010,
     MHP_MSG_DEVICE_DIAGNOSTICS     = 0x0011,
+    MHP_MSG_DEVICE_LOG             = 0x0012,
     MHP_MSG_RESOLVE_SYMBOLS        = 0x0020,
     MHP_MSG_SYMBOLS_RESOLVED       = 0x0021,
     MHP_MSG_QUERY_SYMBOL           = 0x0022,
@@ -57,7 +58,14 @@ enum {
     MHP_MSG_CONTROL_RELEASE        = 0x0044,
     MHP_MSG_PROPERTY_READ          = 0x0050,
     MHP_MSG_PROPERTY_VALUE         = 0x0051,
-    MHP_MSG_PROPERTY_WRITE         = 0x0052
+    MHP_MSG_PROPERTY_WRITE         = 0x0052,
+
+    MHP_MSG_DIAGNOSTIC_FUNCTIONS     = 0x0060,
+    MHP_MSG_DIAGNOSTIC_RUN           = 0x0061,
+    MHP_MSG_DIAGNOSTIC_CANCEL        = 0x0062,
+    MHP_MSG_DIAGNOSTIC_STATUS        = 0x0063,
+    MHP_MSG_DIAGNOSTIC_PROMPT        = 0x0064,
+    MHP_MSG_DIAGNOSTIC_PROMPT_RESULT = 0x0065
 };
 
 /* header flags */
@@ -158,8 +166,30 @@ enum {
     MHP_CAP_SEND_CONTROLS    = 0x00000004UL,
     MHP_CAP_DIAGNOSTICS      = 0x00000008UL,
     MHP_CAP_SOFT_TAKEOVER    = 0x00000010UL,
-    MHP_CAP_CONTROL_LEASES   = 0x00000020UL
+    MHP_CAP_CONTROL_LEASES   = 0x00000020UL,
+    /* the device offers diagnostic routines the simulator can start */
+    MHP_CAP_DIAGNOSTIC_FUNCTIONS = 0x00000040
 };
+
+/* severity of a text line sent to the simulator log */
+enum {
+    MHP_LOG_DEBUG   = 0,
+    MHP_LOG_INFO    = 1,
+    MHP_LOG_WARNING = 2,
+    MHP_LOG_ERROR   = 3
+};
+
+/* progress of a diagnostic routine */
+enum {
+    MHP_DIAGNOSTIC_IDLE      = 0,
+    MHP_DIAGNOSTIC_RUNNING   = 1,
+    MHP_DIAGNOSTIC_SUCCEEDED = 2,
+    MHP_DIAGNOSTIC_FAILED    = 3
+};
+
+/* the user closed the message box without choosing */
+#define MHP_PROMPT_DISMISSED 0xFF
+#define MHP_PROMPT_OPTIONS_MAX 4
 
 /* client session states */
 enum {

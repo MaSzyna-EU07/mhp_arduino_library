@@ -34,6 +34,10 @@
 #define MHP_MAX_PENDING 4
 #endif
 
+#ifndef MHP_MAX_DIAGNOSTICS
+#define MHP_MAX_DIAGNOSTICS 4
+#endif
+
 #if MHP_FRAME_SIZE < MHP_FRAME_SIZE_MIN
 #error "MHP_FRAME_SIZE must be at least 64"
 #endif
@@ -79,6 +83,8 @@ typedef void (*MHPStateHandler)(uint8_t symbol, const MHPValue &value);
 typedef void (*MHPEventHandler)();
 typedef void (*MHPErrorHandler)(uint16_t message, uint16_t error);
 typedef void (*MHPSymbolInfoHandler)(const MHPSymbolInfo &info);
+/* called when the simulator asks the device to start or stop a diagnostic routine */
+typedef void (*MHPDiagnosticHandler)(uint8_t function);
 
 class MHPClient
 {
@@ -112,6 +118,45 @@ public:
     void onSymbolInfo(MHPSymbolInfoHandler handler) { m_onSymbolInfo = handler; }
     /* called when the simulator reports a change of the controlled vehicle */
     void onContextChange(MHPEventHandler handler) { m_onContext = handler; }
+    void onDiagnosticRun(MHPDiagnosticHandler handler) { m_onDiagnosticRun = handler; }
+    void onDiagnosticCancel(MHPDiagnosticHandler handler) { m_onDiagnosticCancel = handler; }
+
+    /* ---- diagnostic routines offered to the simulator ------------------- */
+
+    /* registers a routine the operator can start from the simulator debug panel;
+       returns its function id, or MHP_INVALID_SYMBOL when the table is full */
+    uint8_t addDiagnostic(const char *name);
+
+    bool diagnosticActive() const { return m_diagnosticActive; }
+    uint8_t diagnosticFunction() const { return m_diagnosticFunction; }
+    /* reports how far the routine got; shown in the debug panel */
+    void diagnosticProgress(uint8_t percent, const char *message = NULL);
+    /* ends the routine; the device goes back to its normal loop afterwards */
+    void diagnosticFinished(bool success, const char *message = NULL);
+
+    /* asks the simulator to show a message box and to report back which button was
+       pressed. Only one prompt at a time, and only while a routine is running.
+       With no labels the simulator shows a single OK button. */
+    bool prompt(const char *text, const char *option0 = NULL, const char *option1 = NULL, const char *option2 = NULL);
+    /* true while the user has not answered yet */
+    bool promptPending() const { return m_promptPending; }
+    /* true once an answer arrived and has not been read */
+    bool promptAnswered() const { return m_promptAnswered; }
+    /* reads the answer and clears it: option index, or MHP_PROMPT_DISMISSED */
+    uint8_t promptResult();
+    /* drops a prompt the device no longer cares about */
+    void cancelPrompt();
+
+    /* ---- text log ------------------------------------------------------- */
+
+    /* sends one line to the simulator log and to its debug panel */
+    void log(uint8_t severity, const char *text);
+    void logDebug(const char *text) { log(MHP_LOG_DEBUG, text); }
+    void logInfo(const char *text) { log(MHP_LOG_INFO, text); }
+    void logWarning(const char *text) { log(MHP_LOG_WARNING, text); }
+    void logError(const char *text) { log(MHP_LOG_ERROR, text); }
+    /* the same with a number appended, so a sketch does not need to build strings */
+    void log(uint8_t severity, const char *text, long value);
 
     /* ---- operation ------------------------------------------------------ */
 
@@ -220,6 +265,13 @@ private:
     void handleSymbolInfo(MHPReader &reader);
     void handleStateUpdate(MHPReader &reader, uint8_t flags);
     void handleAck(MHPReader &reader, bool positive);
+    void handleDiagnosticRun(MHPReader &reader, uint8_t flags);
+    void handleDiagnosticCancel(MHPReader &reader);
+    void handlePromptResult(MHPReader &reader);
+    void sendDiagnosticFunctions();
+    void sendDiagnosticStatus(uint8_t state, uint8_t progress, const char *message);
+    void sendPrompt();
+    void abortDiagnostic();
 
     MHPWriter beginMessage();
     void endMessage(uint16_t type, uint8_t flags, const MHPWriter &writer);
@@ -283,6 +335,22 @@ private:
     MHPErrorHandler m_onError;
     MHPSymbolInfoHandler m_onSymbolInfo;
     MHPEventHandler m_onContext;
+    MHPDiagnosticHandler m_onDiagnosticRun;
+    MHPDiagnosticHandler m_onDiagnosticCancel;
+
+    const char *m_diagnostics[MHP_MAX_DIAGNOSTICS];
+    uint8_t m_diagnosticCount;
+    uint8_t m_diagnosticFunction;
+    bool m_diagnosticActive;
+
+    uint32_t m_promptId;
+    uint32_t m_promptSentAt;
+    const char *m_promptText;
+    const char *m_promptOptions[3];
+    uint8_t m_promptOptionCount;
+    uint8_t m_promptOption;
+    bool m_promptPending;
+    bool m_promptAnswered;
 };
 
 /* maps a raw reading onto an output range, clamped; handy for potentiometers */
