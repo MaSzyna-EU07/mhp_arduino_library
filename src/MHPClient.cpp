@@ -14,7 +14,8 @@ namespace {
 
 /* how long to wait for an answer to HELLO, RESOLVE_SYMBOLS or SUBSCRIBE */
 const uint16_t MHP_REQUEST_TIMEOUT_MS = 500;
-const uint8_t MHP_REQUEST_RETRIES = 5;
+/* retries grow from this up to the cap below */
+const uint16_t MHP_REQUEST_INTERVAL_MAX_MS = 4000;
 /* reliable command retransmission */
 const uint16_t MHP_ACK_TIMEOUT_MS = 100;
 const uint8_t MHP_ACK_RETRIES = 3;
@@ -113,6 +114,7 @@ MHPClient::MHPClient(Stream &stream)
     , m_hardware(NULL)
     , m_capabilities(MHP_CAP_RECEIVE_STATE | MHP_CAP_SEND_COMMANDS | MHP_CAP_SEND_CONTROLS | MHP_CAP_DIAGNOSTICS)
     , m_sessionId(0)
+    , m_sessionStartedAt(0)
     , m_sequence(0)
     , m_transaction(0)
     , m_frameSize(MHP_FRAME_SIZE)
@@ -443,7 +445,11 @@ void MHPClient::sendResolveChunk()
     }
 
     MHPWriter writer = beginMessage();
-    m_requestTransaction = ++m_transaction;
+    /* a retry of the same chunk keeps its transaction id, so an answer which took longer than
+       the retry interval is still recognised instead of being dropped as stale */
+    if (m_requestRetries == 0) {
+        m_requestTransaction = ++m_transaction;
+    }
     writer.u32(m_requestTransaction);
     writer.u8(0);
 
@@ -494,7 +500,9 @@ void MHPClient::sendSubscribeChunk()
     }
 
     MHPWriter writer = beginMessage();
-    m_requestTransaction = ++m_transaction;
+    if (m_requestRetries == 0) {
+        m_requestTransaction = ++m_transaction;
+    }
     writer.u32(m_requestTransaction);
     writer.u8(0);
 
@@ -820,7 +828,12 @@ void MHPClient::handleFrame(const uint8_t *packet, uint16_t size)
         peek.u16();
         uint16_t const error = peek.u16();
         if (peek.ok() && (error == MHP_ERR_INVALID_SESSION)) {
-            resetSession(true);
+            /* a rejection which was already on its way when the current session was handed to
+               us refers to the previous one. acting on it would tear down a session which is
+               perfectly good and restart the handshake, over and over */
+            if ((millis() - m_sessionStartedAt) >= MHP_REQUEST_TIMEOUT_MS) {
+                resetSession(true);
+            }
             return;
         }
     }
@@ -894,6 +907,7 @@ void MHPClient::handleWelcome(MHPReader &reader)
     }
 
     m_sessionId = session;
+    m_sessionStartedAt = millis();
     m_sequence = 0;
     m_frameSize = frameSize;
     if (m_frameSize > MHP_FRAME_SIZE) {
@@ -1331,12 +1345,18 @@ void MHPClient::poll()
     }
 
     if ((m_link == MHP_LINK_RESOLVING) || (m_link == MHP_LINK_SUBSCRIBING)) {
-        if ((now - m_lastRequest) >= MHP_REQUEST_TIMEOUT_MS) {
-            if (m_requestRetries >= MHP_REQUEST_RETRIES) {
-                resetSession(true);
-                return;
+        /* each retry waits longer than the last, so a slow link gets a chance to answer rather
+           than being asked again before its reply arrives. the session itself is torn down only
+           by the heartbeat timeout above: while frames keep arriving the link is alive, and
+           restarting the handshake would throw away the progress already made */
+        uint32_t interval = (uint32_t)MHP_REQUEST_TIMEOUT_MS * (1 + m_requestRetries);
+        if (interval > MHP_REQUEST_INTERVAL_MAX_MS) {
+            interval = MHP_REQUEST_INTERVAL_MAX_MS;
+        }
+        if ((now - m_lastRequest) >= interval) {
+            if (m_requestRetries < 250) {
+                ++m_requestRetries;
             }
-            ++m_requestRetries;
             if (m_link == MHP_LINK_RESOLVING) {
                 /* the chunk is rebuilt from the same cursor, so the retry is identical */
                 sendResolveChunk();

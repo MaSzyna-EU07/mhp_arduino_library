@@ -303,6 +303,7 @@ private:
     uint32_t m_capabilities;
 
     uint32_t m_sessionId;
+    uint32_t m_sessionStartedAt;
     uint32_t m_sequence;
     uint32_t m_transaction;
     uint16_t m_frameSize;
