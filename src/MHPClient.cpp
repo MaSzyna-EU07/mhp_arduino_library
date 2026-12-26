@@ -16,13 +16,30 @@ namespace {
 const uint16_t MHP_REQUEST_TIMEOUT_MS = 500;
 /* retries grow from this up to the cap below */
 const uint16_t MHP_REQUEST_INTERVAL_MAX_MS = 4000;
-/* reliable command retransmission */
+/* reliable command retransmission: after 100, 200, 400, 800 and then every 1000 ms, for as long
+   as the simulator keeps a session alive while it stands still, loading for example. giving up
+   on a release would leave the control pressed */
 const uint16_t MHP_ACK_TIMEOUT_MS = 100;
-const uint8_t MHP_ACK_RETRIES = 3;
+const uint16_t MHP_ACK_TIMEOUT_MAX_MS = 1000;
+const uint8_t MHP_ACK_RETRIES = 60;
+/* how long a control has to rest before its position is sent once more */
+const uint16_t MHP_CONTROL_REPEAT_MS = 200;
 /* how many bytes at most are consumed from the serial port in one poll() */
 const uint16_t MHP_READ_BUDGET = 512;
 /* the value helper treats this as "nothing sent yet" */
 const float MHP_NOT_SENT = -1.0e30f;
+
+uint16_t ackTimeout(uint8_t retries)
+{
+    uint16_t const timeout = (retries < 4 ? (uint16_t)(MHP_ACK_TIMEOUT_MS << retries) : MHP_ACK_TIMEOUT_MAX_MS);
+    return (timeout < MHP_ACK_TIMEOUT_MAX_MS ? timeout : MHP_ACK_TIMEOUT_MAX_MS);
+}
+
+/* a refusal which only means "not now" */
+bool isTransient(uint16_t error)
+{
+    return ((error == MHP_ERR_RATE_LIMITED) || (error == MHP_ERR_NOT_READY) || (error == MHP_ERR_BUSY));
+}
 
 float decodeDouble(uint32_t low, uint32_t high)
 {
@@ -187,6 +204,7 @@ uint8_t MHPClient::addSymbol(const char *name, uint8_t kind)
         symbol.out.sentAt = 0;
         symbol.out.sequence = 0;
         symbol.out.state = -1;
+        symbol.out.repeat = false;
     }
     return m_symbolCount++;
 }
@@ -341,6 +359,7 @@ void MHPClient::resetSession(bool notify)
             symbol.out.sentAt = 0;
             symbol.out.sequence = 0;
             symbol.out.state = -1;
+            symbol.out.repeat = false;
         }
     }
 
@@ -431,6 +450,9 @@ void MHPClient::sendHello()
             }
         }
     }
+    /* whatever the line picked up while the board was starting would spoil the greeting; an
+       extra delimiter ends it */
+    m_stream.write((uint8_t)0x00);
     endMessage(MHP_MSG_HELLO, MHP_FLAG_NONE, writer);
     m_lastHello = millis();
 }
@@ -624,7 +646,13 @@ bool MHPClient::sendCommandFast(uint8_t symbol, uint8_t action, float parameter1
 
 bool MHPClient::sendCommand(uint8_t symbol, uint8_t action, float parameter1, float parameter2)
 {
-    if (!ready()) {
+    return queueCommand(symbol, symbol, action, parameter1, parameter2);
+}
+
+bool MHPClient::queueCommand(uint8_t group, uint8_t symbol, uint8_t action, float parameter1, float parameter2)
+{
+    const Symbol *entry = symbolOf(symbol);
+    if (!ready() || (entry == NULL) || (entry->kind != MHP_KIND_COMMAND) || ((entry->flags & SYMBOL_RESOLVED) == 0)) {
         return false;
     }
 
@@ -640,21 +668,38 @@ bool MHPClient::sendCommand(uint8_t symbol, uint8_t action, float parameter1, fl
         return false;
     }
 
-    uint32_t const transaction = ++m_transaction;
-    if (!sendCommandEvent(transaction, symbol, action, parameter1, parameter2, true)) {
-        return false;
-    }
-
     Pending &pending = m_pending[slot];
-    pending.transaction = transaction;
-    pending.sentAt = millis();
+    pending.transaction = ++m_transaction;
     pending.parameter1 = parameter1;
     pending.parameter2 = parameter2;
     pending.symbol = symbol;
     pending.action = action;
     pending.retries = 0;
+    pending.group = group;
     pending.active = true;
+    pending.sent = false;
+    if (!isBlocked(pending)) {
+        transmitPending(pending);
+    }
     return true;
+}
+
+void MHPClient::transmitPending(Pending &pending)
+{
+    pending.sent = true;
+    pending.sentAt = millis();
+    sendCommandEvent(pending.transaction, pending.symbol, pending.action, pending.parameter1, pending.parameter2, true);
+}
+
+bool MHPClient::isBlocked(const Pending &pending) const
+{
+    for (uint8_t index = 0; index < MHP_MAX_PENDING; ++index) {
+        const Pending &other = m_pending[index];
+        if (other.active && (other.group == pending.group) && ((int32_t)(other.transaction - pending.transaction) < 0)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool MHPClient::setControl(uint8_t symbol, float value)
@@ -690,8 +735,12 @@ bool MHPClient::button(uint8_t symbol, bool pressed)
     if ((entry->out.state != 0) == pressed) {
         return false;
     }
+    if (!sendCommand(symbol, pressed ? MHP_PRESS : MHP_RELEASE)) {
+        /* the change is still to be sent, the next call tries again */
+        return false;
+    }
     entry->out.state = (pressed ? 1 : 0);
-    return sendCommand(symbol, pressed ? MHP_PRESS : MHP_RELEASE);
+    return true;
 }
 
 bool MHPClient::button(uint8_t onSymbol, uint8_t offSymbol, bool state)
@@ -707,8 +756,11 @@ bool MHPClient::button(uint8_t onSymbol, uint8_t offSymbol, bool state)
     if ((entry->out.state != 0) == state) {
         return false;
     }
+    if (!queueCommand(onSymbol, state ? onSymbol : offSymbol, MHP_PRESS, 0.0f, 0.0f)) {
+        return false;
+    }
     entry->out.state = (state ? 1 : 0);
-    return sendCommand(state ? onSymbol : offSymbol, MHP_PRESS);
+    return true;
 }
 
 bool MHPClient::control(uint8_t symbol, float value, float deadband, uint16_t minIntervalMs)
@@ -717,10 +769,14 @@ bool MHPClient::control(uint8_t symbol, float value, float deadband, uint16_t mi
     if ((entry == NULL) || (entry->kind != MHP_KIND_COMMAND) || !ready()) {
         return false;
     }
+    uint32_t const now = millis();
     if ((entry->out.sent != MHP_NOT_SENT) && (fabs(value - entry->out.sent) < deadband)) {
+        if (entry->out.repeat && ((now - entry->out.sentAt) >= MHP_CONTROL_REPEAT_MS)) {
+            entry->out.repeat = false;
+            setControl(symbol, entry->out.sent);
+        }
         return false;
     }
-    uint32_t const now = millis();
     if ((entry->out.sent != MHP_NOT_SENT) && ((now - entry->out.sentAt) < minIntervalMs)) {
         return false;
     }
@@ -729,6 +785,7 @@ bool MHPClient::control(uint8_t symbol, float value, float deadband, uint16_t mi
     }
     entry->out.sent = value;
     entry->out.sentAt = now;
+    entry->out.repeat = true;
     return true;
 }
 
@@ -740,7 +797,13 @@ void MHPClient::servicePending()
         if (!pending.active) {
             continue;
         }
-        if ((now - pending.sentAt) < MHP_ACK_TIMEOUT_MS) {
+        if (!pending.sent) {
+            if (!isBlocked(pending)) {
+                transmitPending(pending);
+            }
+            continue;
+        }
+        if ((now - pending.sentAt) < ackTimeout(pending.retries)) {
             continue;
         }
         if (pending.retries >= MHP_ACK_RETRIES) {
@@ -752,9 +815,8 @@ void MHPClient::servicePending()
             continue;
         }
         ++pending.retries;
-        pending.sentAt = now;
         ++m_statistics.retransmissions;
-        sendCommandEvent(pending.transaction, pending.symbol, pending.action, pending.parameter1, pending.parameter2, true);
+        transmitPending(pending);
     }
 }
 
@@ -906,6 +968,15 @@ void MHPClient::handleWelcome(MHPReader &reader)
         return;
     }
 
+    if (session == m_sessionId) {
+        /* the answer to a greeting repeated in the meantime; what is under way goes on */
+        return;
+    }
+
+    if (m_sessionId != 0) {
+        /* handles and commands of the previous session mean nothing in the new one */
+        resetSession(true);
+    }
     m_sessionId = session;
     m_sessionStartedAt = millis();
     m_sequence = 0;
@@ -1064,16 +1135,21 @@ void MHPClient::handleAck(MHPReader &reader, bool positive)
 
     if (!positive) {
         ++m_statistics.nacks;
-        if (m_onError != NULL) {
-            m_onError(message, error);
-        }
     }
 
     for (uint8_t index = 0; index < MHP_MAX_PENDING; ++index) {
         if (m_pending[index].active && (m_pending[index].transaction == transaction)) {
+            if (isTransient(error)) {
+                /* stays pending, so it goes out again after its timeout */
+                return;
+            }
             m_pending[index].active = false;
             break;
         }
+    }
+
+    if (!positive && (m_onError != NULL)) {
+        m_onError(message, error);
     }
 }
 

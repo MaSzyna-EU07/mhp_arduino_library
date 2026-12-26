@@ -208,7 +208,7 @@ Zdefiniuj przed dołączeniem biblioteki albo jako flagi kompilacji:
 | `MHP_MAX_PENDING` | 4 | ile komend może naraz czekać na potwierdzenie |
 | `MHP_MAX_DIAGNOSTICS` | 4 | ile procedur diagnostycznych może zarejestrować szkic |
 
-Zmierzone kompilatorem avr-gcc 7.3 na niewielkim, ale kompletnym szkicu (trzy symbole, nastawy i
+Zmierzone kompilatorem avr-gcc 7.3 dla wersji 1.0 biblioteki na niewielkim, ale kompletnym szkicu (trzy symbole, nastawy i
 lampki):
 
 | Płytka | Ustawienia | Flash | RAM |
@@ -222,7 +222,10 @@ tylko kilka dodatkowych wiadomości podczas rozwiązywania symboli.
 ## Uwagi o łączu
 
 * Jedno połączenie szeregowe to jeden kontroler i jedna sesja. Każdy kontroler dostaje własny wpis `uart2`.
-* 115200 bodów w zupełności wystarczy małemu panelowi; 1000000 pasuje do pełnego pulpitu.
+* 115200 bodów w zupełności wystarczy małemu panelowi; 1000000 pasuje do pełnego pulpitu z szybką płytką.
+* AVR z zegarem 16 MHz (Uno, Nano, Mega, z CH340 albo 16U2 jako konwerterem USB) najlepiej działa z prędkością **250000**: jego UART dzieli ją dokładnie, a przy 115200 myli się o 2,1%.
+* Rdzeń AVR buforuje tylko 64 odebrane bajty. To 5,5 ms przy 115200, 2,5 ms przy 250000 i 0,6 ms przy 1000000, więc `poll()` trzeba wołać częściej albo powiększyć bufor flagą kompilacji `-DSERIAL_RX_BUFFER_SIZE=256`. Szkic, który się spóźnia, gubi ramki, co widać w `crcErrors` i `lengthErrors` ze `statistics()`; biblioteka sobie z tym radzi, ale mierniki chodzą mniej płynnie.
+* Otwarcie portu resetuje większość płytek (linia DTR), więc pulpit jest gotowy od jednej do trzech sekund po wciśnięciu **Connect** w symulatorze.
 * Nastawy analogowe wysyłaj z częstotliwością 20-50 Hz, a przyciski zdarzeniowo. Wartości niezmienionych nie należy wysyłać wcale - `control()` i `button()` już o to dbają.
 * W konfiguracji przechowuj **nazwy** symboli, nigdy uchwytów. Uchwyty żyją tylko tak długo jak sesja.
 

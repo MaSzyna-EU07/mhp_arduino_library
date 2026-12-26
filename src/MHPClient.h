@@ -189,7 +189,9 @@ public:
 
     /* ---- driving the simulator ------------------------------------------ */
 
-    /* discrete command, retransmitted until acknowledged */
+    /* discrete command, retransmitted until acknowledged; the next one with the same symbol
+       waits for its turn, so a press never overtakes the release before it. false when all
+       of the MHP_MAX_PENDING slots are taken: try again later */
     bool sendCommand(uint8_t symbol, uint8_t action = MHP_PRESS, float parameter1 = 0.0f, float parameter2 = 0.0f);
     /* discrete command without acknowledgement, for high rate or optional actions */
     bool sendCommandFast(uint8_t symbol, uint8_t action = MHP_PRESS, float parameter1 = 0.0f, float parameter2 = 0.0f);
@@ -202,7 +204,8 @@ public:
     bool button(uint8_t symbol, bool pressed);
     /* two command switch: one command for the closed state, one for the open one */
     bool button(uint8_t onSymbol, uint8_t offSymbol, bool state);
-    /* analogue control helper: sends only real movement, at a bounded rate */
+    /* analogue control helper: sends only real movement, at a bounded rate, and the position
+       it stopped at once more, in case that very frame got lost on the line */
     bool control(uint8_t symbol, float value, float deadband = 0.002f, uint16_t minIntervalMs = 20);
 
     /* optional device diagnostics, shown in the simulator debug panel */
@@ -232,7 +235,10 @@ private:
                 float sent;
                 uint32_t sentAt;
                 uint32_t sequence;
+                /* buttons: the last position sent, -1 before the first reading */
                 int8_t state;
+                /* controls: the position reached has still to be sent once more */
+                bool repeat;
             } out;
         };
     };
@@ -246,7 +252,10 @@ private:
         uint8_t symbol;
         uint8_t action;
         uint8_t retries;
+        /* commands of one group are delivered strictly in the order they were given */
+        uint8_t group;
         bool active;
+        bool sent;
     };
 
     enum { SYMBOL_SUBSCRIBE = 0x01, SYMBOL_RESOLVED = 0x02, SYMBOL_SUBSCRIBED = 0x04 };
@@ -283,6 +292,10 @@ private:
     void sendPing();
     void sendPong(uint32_t token);
     bool sendCommandEvent(uint32_t transaction, uint8_t symbol, uint8_t action, float parameter1, float parameter2, bool acknowledge);
+    bool queueCommand(uint8_t group, uint8_t symbol, uint8_t action, float parameter1, float parameter2);
+    void transmitPending(Pending &pending);
+    /* true while an older command of the same group waits for its answer */
+    bool isBlocked(const Pending &pending) const;
     void servicePending();
 
     Stream &m_stream;

@@ -137,6 +137,10 @@ horn from sounding when the operator plugs the USB cable in with the button pres
 Values outside the range declared by the simulator are rejected with `OUT_OF_RANGE` rather than
 clipped, and the rejection arrives in the `onError` callback.
 
+Commands sent with one symbol, or by one `button()`, are delivered in the order they were given: the
+next one goes out when the one before is acknowledged. `button()` returns `false` and tries again on
+the next call when all `MHP_MAX_PENDING` slots are taken, so call it in every pass of `loop()`.
+
 ### Link
 
 | Call | Meaning |
@@ -204,7 +208,7 @@ Define these before including the library, or as build flags:
 | `MHP_MAX_PENDING` | 4 | commands waiting for acknowledgement at the same time |
 | `MHP_MAX_DIAGNOSTICS` | 4 | diagnostic routines the sketch can register |
 
-Measured with avr-gcc 7.3 on a small but complete sketch (three symbols, controls and lamps):
+Measured with avr-gcc 7.3 and version 1.0 of the library on a small but complete sketch (three symbols, controls and lamps):
 
 | Board | Settings | Flash | RAM |
 | --- | --- | --- | --- |
@@ -217,7 +221,10 @@ costs nothing but a few more messages during symbol resolution.
 ## Notes on the wire
 
 * One serial connection is one controller with one session. Several controllers each get their own `uart2` entry.
-* 115200 baud is plenty for a small panel; 1000000 suits a full desk.
+* 115200 baud is plenty for a small panel; 1000000 suits a full desk with a fast board.
+* An AVR at 16 MHz (Uno, Nano, Mega, with a CH340 or a 16U2 as the USB converter) runs best at **250000**: its UART divides that rate out exactly, while 115200 comes out 2.1% off.
+* An AVR core buffers only 64 received bytes. That is 5.5 ms at 115200, 2.5 ms at 250000 and 0.6 ms at 1000000, so call `poll()` more often than that, or enlarge the buffer with the build flag `-DSERIAL_RX_BUFFER_SIZE=256`. A sketch which is late loses frames, seen as `crcErrors` and `lengthErrors` in `statistics()`; the library recovers from it, but the gauges move less smoothly.
+* Opening the port resets most boards (the DTR line), so a desk is ready one to three seconds after **Connect** in the simulator.
 * Send analogue controls at 20-50 Hz and buttons on events. Unchanged values should not be sent at all - `control()` and `button()` already take care of that.
 * Store symbol **names** in your configuration, never handles. Handles only live as long as a session.
 
